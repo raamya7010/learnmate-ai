@@ -21,8 +21,27 @@ def _get_client() -> genai.Client:
         )
     return genai.Client(
         api_key=settings.GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=55_000),
+        http_options=types.HttpOptions(timeout=35_000),
     )
+
+
+def _model_chain(use_lite: bool = False) -> list[str]:
+    raw = (
+        [
+            settings.GEMINI_LITE_MODEL,
+            "gemini-3-flash-preview",
+            settings.GEMINI_FALLBACK_MODEL,
+            settings.GEMINI_PRIMARY_MODEL,
+        ]
+        if use_lite
+        else [
+            settings.GEMINI_PRIMARY_MODEL,
+            settings.GEMINI_FALLBACK_MODEL,
+            "gemini-3-flash-preview",
+            settings.GEMINI_LITE_MODEL,
+        ]
+    )
+    return list(dict.fromkeys(m for m in raw if m))
 
 
 def _language_instruction(language: str, user_text: str = "") -> str:
@@ -46,15 +65,11 @@ async def generate_content_with_fallback(
     use_lite: bool = False,
 ) -> str:
     client = _get_client()
-    models_to_try = (
-        [settings.GEMINI_LITE_MODEL, settings.GEMINI_PRIMARY_MODEL]
-        if use_lite
-        else [settings.GEMINI_PRIMARY_MODEL, settings.GEMINI_FALLBACK_MODEL]
-    )
+    models_to_try = _model_chain(use_lite=use_lite)
 
     last_err: Exception | None = None
     for model_name in models_to_try:
-        use_thinking_cfg = True
+        use_thinking_cfg = "lite" not in model_name.lower()
         for attempt in range(2):
             try:
                 cfg_kwargs: dict = {
@@ -86,8 +101,11 @@ async def generate_content_with_fallback(
                 ):
                     use_thinking_cfg = False
                     continue
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    await asyncio.sleep(1.5 * (attempt + 1))
+                if any(
+                    code in err_str
+                    for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
+                ):
+                    await asyncio.sleep(1.2 * (attempt + 1))
                     continue
                 break
     raise AIServiceError(f"Gemini generation failed: {last_err}")
@@ -100,61 +118,60 @@ async def stream_content_with_fallback(
 ) -> AsyncGenerator[str, None]:
     """Stream text chunks from Gemini asynchronously."""
     client = _get_client()
-    models_to_try = [settings.GEMINI_PRIMARY_MODEL, settings.GEMINI_FALLBACK_MODEL]
+    models_to_try = _model_chain(use_lite=False)
     last_err: Exception | None = None
 
     for model_name in models_to_try:
-        try:
-            def _stream_sync():
-                return list(
-                    client.models.generate_content_stream(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            temperature=temperature,
-                        ),
-                    )
-                )
+        for use_thinking_cfg in (
+            [True, False] if "lite" not in model_name.lower() else [False]
+        ):
+            try:
+                queue: asyncio.Queue[str | None] = asyncio.Queue()
+                loop = asyncio.get_running_loop()
 
-            # Use queue-based streaming thread so SSE flushes tokens immediately
-            queue: asyncio.Queue[str | None] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
+                def _worker():
+                    try:
+                        cfg_kwargs: dict = {
+                            "system_instruction": system_instruction,
+                            "temperature": temperature,
+                        }
+                        if use_thinking_cfg:
+                            cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                                thinking_level="low"
+                            )
+                        for chunk in client.models.generate_content_stream(
+                            model=model_name,
+                            contents=contents,
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        ):
+                            if chunk.text:
+                                loop.call_soon_threadsafe(queue.put_nowait, chunk.text)
+                    except Exception as inner_exc:
+                        loop.call_soon_threadsafe(queue.put_nowait, f"__ERR__:{inner_exc}")
+                    finally:
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
 
-            def _worker():
-                try:
-                    for chunk in client.models.generate_content_stream(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            temperature=temperature,
-                            thinking_config=types.ThinkingConfig(thinking_level="low"),
-                        ),
-                    ):
-                        if chunk.text:
-                            loop.call_soon_threadsafe(queue.put_nowait, chunk.text)
-                except Exception as inner_exc:
-                    loop.call_soon_threadsafe(queue.put_nowait, f"__ERR__:{inner_exc}")
-                finally:
-                    loop.call_soon_threadsafe(queue.put_nowait, None)
-
-            task = asyncio.create_task(asyncio.to_thread(_worker))
-            emitted_any = False
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                if item.startswith("__ERR__:"):
-                    raise RuntimeError(item[len("__ERR__:") :])
-                emitted_any = True
-                yield item
-            await task
-            if emitted_any:
-                return
-        except Exception as exc:
-            last_err = exc
-            continue
+                task = asyncio.create_task(asyncio.to_thread(_worker))
+                emitted_any = False
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    if item.startswith("__ERR__:"):
+                        raise RuntimeError(item[len("__ERR__:") :])
+                    emitted_any = True
+                    yield item
+                await task
+                if emitted_any:
+                    return
+            except Exception as exc:
+                last_err = exc
+                err_str = str(exc)
+                if use_thinking_cfg and (
+                    "thinking" in err_str.lower() or "INVALID_ARGUMENT" in err_str
+                ):
+                    continue
+                break
     raise AIServiceError(f"Gemini streaming failed: {last_err}")
 
 
