@@ -15,7 +15,10 @@ settings = get_settings()
 def _get_genai_client() -> genai.Client | None:
     if not settings.GEMINI_API_KEY:
         return None
-    return genai.Client(api_key=settings.GEMINI_API_KEY)
+    return genai.Client(
+        api_key=settings.GEMINI_API_KEY,
+        http_options=types.HttpOptions(timeout=30_000),
+    )
 
 
 async def embed_texts(texts: list[str], batch_size: int = 16) -> list[list[float] | None]:

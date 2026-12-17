@@ -19,7 +19,10 @@ def _get_client() -> genai.Client:
         raise AIServiceError(
             "GEMINI_API_KEY is not configured on the server. Add your Google Gemini API key in backend environment variables."
         )
-    return genai.Client(api_key=settings.GEMINI_API_KEY)
+    return genai.Client(
+        api_key=settings.GEMINI_API_KEY,
+        http_options=types.HttpOptions(timeout=55_000),
+    )
 
 
 def _language_instruction(language: str, user_text: str = "") -> str:
@@ -51,6 +54,7 @@ async def generate_content_with_fallback(
 
     last_err: Exception | None = None
     for model_name in models_to_try:
+        use_thinking_cfg = True
         for attempt in range(2):
             try:
                 cfg_kwargs: dict = {
@@ -59,6 +63,10 @@ async def generate_content_with_fallback(
                 }
                 if response_mime_type:
                     cfg_kwargs["response_mime_type"] = response_mime_type
+                if use_thinking_cfg:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_level="low"
+                    )
 
                 def _call():
                     return client.models.generate_content(
@@ -72,7 +80,13 @@ async def generate_content_with_fallback(
                     return resp.text
             except Exception as exc:
                 last_err = exc
-                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                err_str = str(exc)
+                if use_thinking_cfg and (
+                    "thinking" in err_str.lower() or "INVALID_ARGUMENT" in err_str
+                ):
+                    use_thinking_cfg = False
+                    continue
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
                 break
@@ -115,6 +129,7 @@ async def stream_content_with_fallback(
                         config=types.GenerateContentConfig(
                             system_instruction=system_instruction,
                             temperature=temperature,
+                            thinking_config=types.ThinkingConfig(thinking_level="low"),
                         ),
                     ):
                         if chunk.text:
@@ -272,33 +287,46 @@ Include:
 
 
 async def detect_language_and_intent(message: str) -> dict:
-    """Lightweight classification using Gemini Lite with deterministic fallback."""
+    """Zero-latency deterministic language & intent routing so SSE streaming begins immediately."""
     marks_match = re.search(r"\b(\d{1,2})\s*(?:marks?|mark|m)\b", message, re.IGNORECASE)
     marks_val = int(marks_match.group(1)) if marks_match else None
+    msg_lower = message.lower()
 
-    if not settings.GEMINI_API_KEY:
-        return {"language": "English", "intent": "exam_answer" if marks_val else "general", "marks": marks_val}
+    # Script / Tanglish / Indian language detection
+    if re.search(r"[\u0B80-\u0BFF]", message):
+        lang = "Tamil"
+    elif re.search(r"[\u0900-\u097F]", message):
+        lang = "Hindi"
+    elif re.search(r"[\u0D00-\u0D7F]", message):
+        lang = "Malayalam"
+    elif re.search(r"[\u0C00-\u0C7F]", message):
+        lang = "Telugu"
+    elif re.search(
+        r"\b(tanglish|pannunga|sollunga|epdi|enna|puriyala|la\s|ah\s|ku\s|oda|illai|iruku|podunga)\b",
+        msg_lower,
+    ):
+        lang = "Tanglish"
+    else:
+        lang = "English"
 
-    prompt = f"""Classify the student's message into JSON:
-- language: detected language (e.g., "English", "Tamil", "Tanglish", "Hindi", "Malayalam", "Telugu", etc.)
-- intent: one of ["simple_explanation", "detailed_explanation", "example_request", "comparison", "summary", "exam_answer", "step_by_step", "general"]
-- marks: integer if marks requested (e.g. 2, 6, 10, 16), else null
+    if marks_val:
+        intent = "exam_answer"
+    elif any(k in msg_lower for k in ("compare", "difference", "vs", "versus", "distinguish")):
+        intent = "comparison"
+    elif any(k in msg_lower for k in ("example", "real world", "real-world", "scenario")):
+        intent = "example_request"
+    elif any(k in msg_lower for k in ("step by step", "step-by-step", "steps")):
+        intent = "step_by_step"
+    elif any(k in msg_lower for k in ("summarize", "summary", "short notes", "overview")):
+        intent = "summary"
+    elif any(k in msg_lower for k in ("simple", "simply", "easy", "eli5")):
+        intent = "simple_explanation"
+    elif any(k in msg_lower for k in ("detail", "detailed", "in-depth", "thorough")):
+        intent = "detailed_explanation"
+    else:
+        intent = "general"
 
-Message: {message[:500]}"""
-    try:
-        raw = await generate_content_with_fallback(
-            prompt,
-            "Return strict JSON only.",
-            temperature=0.0,
-            response_mime_type="application/json",
-            use_lite=True,
-        )
-        data = json.loads(raw)
-        if marks_val and not data.get("marks"):
-            data["marks"] = marks_val
-        return data
-    except Exception:
-        return {"language": "English", "intent": "exam_answer" if marks_val else "general", "marks": marks_val}
+    return {"language": lang, "intent": intent, "marks": marks_val}
 
 
 async def stream_chat_answer(

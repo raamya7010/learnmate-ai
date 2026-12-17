@@ -354,7 +354,10 @@ Return strict JSON matching:
 {{"units": [{{"unit_number": 1, "title": "...", "page_start": 1, "page_end": 10, "topics": [{{"title": "...", "subtopics": ["..."], "page_start": 1, "page_end": 4}}]}}]}}"""
 
     try:
-        client = genai.Client(api_key=settings.GEMINI_API_KEY)
+        client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=45_000),
+        )
 
         def _call():
             return client.models.generate_content(
@@ -363,6 +366,7 @@ Return strict JSON matching:
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     temperature=0.1,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
                 ),
             )
 

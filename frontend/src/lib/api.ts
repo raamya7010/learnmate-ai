@@ -56,9 +56,11 @@ export async function apiFetch<T>(
   }
 
   let attempt = 0;
+  const method = (options.method || "GET").toUpperCase();
+  const effectiveRetries = method === "GET" ? maxRetries : 1;
   while (true) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 45000);
+    const timer = setTimeout(() => controller.abort(), 120000);
     try {
       const resp = await fetch(`${API_BASE_URL}${path}`, {
         ...options,
@@ -68,7 +70,7 @@ export async function apiFetch<T>(
       });
       clearTimeout(timer);
 
-      if ([502, 503, 504].includes(resp.status) && attempt < maxRetries) {
+      if ([502, 503, 504].includes(resp.status) && attempt < effectiveRetries) {
         emitWakeState(
           "waking",
           "Waking up the LearnMate AI server—please wait while it starts up..."
@@ -97,7 +99,7 @@ export async function apiFetch<T>(
       clearTimeout(timer);
       if (err instanceof ApiError) throw err;
 
-      if (attempt < maxRetries) {
+      if (attempt < effectiveRetries && err instanceof Error && err.name !== "AbortError") {
         emitWakeState(
           "waking",
           "Connecting to LearnMate AI backend—retrying automatically if server is waking from sleep..."
