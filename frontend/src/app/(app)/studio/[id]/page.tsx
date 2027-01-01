@@ -139,7 +139,9 @@ function StudioContent() {
     try {
       const qs = historyScope === "doc" ? `?document_id=${encodeURIComponent(docId)}` : "";
       const list = await apiFetch<ChatSessionItem[]>(`/api/chat/sessions${qs}`);
-      setChatSessions(list);
+      const filtered =
+        historyScope === "doc" ? list.filter((s) => s.document_id === docId) : list;
+      setChatSessions(filtered);
     } catch {
       // non-fatal
     } finally {
