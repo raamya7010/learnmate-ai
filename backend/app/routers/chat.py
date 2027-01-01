@@ -1,7 +1,8 @@
 import json
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -21,14 +22,14 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 @router.get("/sessions")
 async def list_chat_sessions(
-    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+    document_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    res = await db.execute(
-        select(ChatSession)
-        .where(ChatSession.user_id == current_user.id)
-        .order_by(ChatSession.updated_at.desc())
-        .limit(30)
-    )
+    stmt = select(ChatSession).where(ChatSession.user_id == current_user.id)
+    if document_id:
+        stmt = stmt.where(ChatSession.document_id == document_id)
+    res = await db.execute(stmt.order_by(ChatSession.updated_at.desc()).limit(50))
     sessions = list(res.scalars().all())
     return [
         {
@@ -36,6 +37,7 @@ async def list_chat_sessions(
             "document_id": s.document_id,
             "title": s.title,
             "preferred_language": s.preferred_language,
+            "created_at": s.created_at,
             "updated_at": s.updated_at,
         }
         for s in sessions
@@ -216,6 +218,11 @@ async def chat_stream(
                         intent=intent_meta.get("intent", "general"),
                         citations=cited_pages,
                     )
+                )
+                await save_db.execute(
+                    update(ChatSession)
+                    .where(ChatSession.id == session_id)
+                    .values(updated_at=datetime.now(timezone.utc))
                 )
                 await save_db.commit()
 

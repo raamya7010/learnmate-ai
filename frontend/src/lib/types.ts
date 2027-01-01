@@ -116,4 +116,14 @@ export interface ChatMessageItem {
   detected_language?: string;
   intent?: string;
   citations?: number[];
+  created_at?: string;
+}
+
+export interface ChatSessionItem {
+  id: string;
+  document_id: string | null;
+  title: string;
+  preferred_language: string;
+  created_at?: string;
+  updated_at: string;
 }

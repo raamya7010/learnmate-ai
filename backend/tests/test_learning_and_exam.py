@@ -180,3 +180,66 @@ async def test_learning_exam_quizzes_and_pyq_honesty(client):
         assert djson["completed_topics"] >= 1
         assert djson["quizzes_taken"] == 1
         assert any(w["topic"] == "Normalization" for w in djson["weak_topics"])
+
+
+@pytest.mark.asyncio
+async def test_chat_history_persistence_and_listing(client):
+    import json
+
+    reg = await client.post(
+        "/api/auth/register",
+        json={"email": "chathist@example.com", "password": "secret123", "full_name": "Chat Tester"},
+    )
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    pdf_bytes = make_sample_pdf_bytes(num_pages=2)
+    up = await client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("chat_notes.pdf", pdf_bytes, "application/pdf")},
+        data={"title": "Chat Notes", "subject_name": "DBMS", "sync_index": "true"},
+    )
+    doc_id = up.json()["id"]
+
+    async def fake_stream(*args, **kwargs):
+        yield "Three-schema architecture separates "
+        yield "External, Conceptual, and Internal levels [Page 2]."
+
+    with patch("app.routers.chat.stream_chat_answer", side_effect=fake_stream):
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"document_id": doc_id, "message": "Explain Database Architecture", "language": "English"},
+        )
+        assert resp.status_code == 200
+        session_id = None
+        for line in resp.text.splitlines():
+            if line.startswith("data:"):
+                ev = json.loads(line[5:].strip())
+                if ev.get("type") == "meta":
+                    session_id = ev.get("session_id")
+        assert session_id
+
+    # Verify session appears in /api/chat/sessions filtered by document_id and unfiltered
+    sess_list = await client.get(f"/api/chat/sessions?document_id={doc_id}", headers=headers)
+    assert sess_list.status_code == 200
+    sessions = sess_list.json()
+    assert len(sessions) == 1
+    assert sessions[0]["id"] == session_id
+    assert "Explain Database Architecture" in sessions[0]["title"]
+
+    # Verify full conversation (user question + AI answer) is retrieved
+    detail = await client.get(f"/api/chat/sessions/{session_id}", headers=headers)
+    assert detail.status_code == 200
+    msgs = detail.json()["messages"]
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "user"
+    assert msgs[0]["content"] == "Explain Database Architecture"
+    assert msgs[1]["role"] == "assistant"
+    assert "Three-schema architecture" in msgs[1]["content"]
+
+    # Delete session
+    del_resp = await client.delete(f"/api/chat/sessions/{session_id}", headers=headers)
+    assert del_resp.status_code == 200
+    after = await client.get(f"/api/chat/sessions?document_id={doc_id}", headers=headers)
+    assert after.json() == []
