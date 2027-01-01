@@ -358,19 +358,40 @@ Return strict JSON matching:
             api_key=settings.GEMINI_API_KEY,
             http_options=types.HttpOptions(timeout=45_000),
         )
-
-        def _call():
-            return client.models.generate_content(
-                model=settings.GEMINI_PRIMARY_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                    thinking_config=types.ThinkingConfig(thinking_level="low"),
-                ),
+        models_to_try = list(
+            dict.fromkeys(
+                [
+                    settings.GEMINI_PRIMARY_MODEL,
+                    settings.GEMINI_FALLBACK_MODEL,
+                    "gemini-3-flash-preview",
+                    settings.GEMINI_LITE_MODEL,
+                ]
             )
+        )
+        resp = None
+        for m_name in models_to_try:
+            try:
+                cfg_kwargs: dict = {
+                    "response_mime_type": "application/json",
+                    "temperature": 0.1,
+                }
+                if "lite" not in m_name.lower():
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
 
-        resp = await asyncio.to_thread(_call)
+                def _call():
+                    return client.models.generate_content(
+                        model=m_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+
+                resp = await asyncio.to_thread(_call)
+                if resp and resp.text:
+                    break
+            except Exception:
+                continue
+        if not resp or not resp.text:
+            return None
         data = json.loads(resp.text)
         units = data.get("units", [])
         if isinstance(units, list) and units:

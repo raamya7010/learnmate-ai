@@ -4,18 +4,23 @@ import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
   ClipboardCheck,
+  Download,
   ExternalLink,
   FileSearch,
   GraduationCap,
   HelpCircle,
   Loader2,
+  ShieldCheck,
   Sparkles,
   AlertCircle,
 } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, downloadAuthenticatedPdf } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import { DocumentItem } from "@/lib/types";
+import { DocumentItem, LearningHistoryDetail } from "@/lib/types";
 import MarkdownRenderer from "@/components/MarkdownRenderer";
+import HistoryDrawer from "@/components/HistoryDrawer";
+import DownloadPdfButton from "@/components/DownloadPdfButton";
+import PlusPdfPicker from "@/components/PlusPdfPicker";
 
 type ExamTab = "marks" | "pyq" | "important" | "evaluator";
 
@@ -23,25 +28,42 @@ export default function ExamPrepPage() {
   const { user } = useAuth();
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [selectedDocId, setSelectedDocId] = useState("");
+  const [overrideDoc, setOverrideDoc] = useState<DocumentItem | null>(null);
   const [tab, setTab] = useState<ExamTab>("marks");
   const [language, setLanguage] = useState("auto");
+  const [historyRefresh, setHistoryRefresh] = useState(0);
 
   // Dynamic Marks
   const [question, setQuestion] = useState("");
   const [marks, setMarks] = useState(16);
   const [style, setStyle] = useState("exam_oriented");
   const [marksResult, setMarksResult] = useState("");
+  const [marksHistoryId, setMarksHistoryId] = useState<string | null>(null);
   const [marksBusy, setMarksBusy] = useState(false);
 
   // PYQ Finder
   const [pyqSubject, setPyqSubject] = useState("");
+  const [pyqSubjectCode, setPyqSubjectCode] = useState("");
   const [pyqUni, setPyqUni] = useState("");
+  const [pyqCollege, setPyqCollege] = useState("");
+  const [pyqDept, setPyqDept] = useState("");
   const [pyqReg, setPyqReg] = useState("");
   const [pyqSem, setPyqSem] = useState("");
+  const [pyqYear, setPyqYear] = useState("");
   const [pyqResult, setPyqResult] = useState<{
     verified: boolean;
     message: string;
-    papers: { title: string; year: string; url: string; questions?: string[] }[];
+    papers: {
+      title: string;
+      university?: string;
+      subject?: string;
+      year: string;
+      regulation?: string;
+      url: string;
+      source_type?: "official" | "third_party" | string;
+      is_pdf?: boolean;
+      questions?: string[];
+    }[];
     pattern_analysis?: {
       repeated_topics?: string[];
       observed_mark_pattern?: string;
@@ -56,6 +78,7 @@ export default function ExamPrepPage() {
     "important-questions"
   );
   const [sheetResult, setSheetResult] = useState("");
+  const [sheetHistoryId, setSheetHistoryId] = useState<string | null>(null);
   const [sheetBusy, setSheetBusy] = useState(false);
 
   // Answer Evaluator
@@ -79,6 +102,11 @@ export default function ExamPrepPage() {
   const [evalBusy, setEvalBusy] = useState(false);
   const [err, setErr] = useState("");
 
+  const effectiveDocId = overrideDoc?.id || selectedDocId;
+  const activeDoc =
+    overrideDoc || docs.find((d) => d.id === selectedDocId) || null;
+  const effectiveSubject = activeDoc?.subject_name || activeDoc?.title || "General Subject";
+
   useEffect(() => {
     apiFetch<DocumentItem[]>("/api/documents")
       .then((list) => {
@@ -95,20 +123,30 @@ export default function ExamPrepPage() {
   useEffect(() => {
     if (user?.profile) {
       setPyqUni(user.profile.university || "");
+      setPyqCollege(user.profile.college || "");
+      setPyqDept(user.profile.department || "");
       setPyqReg(user.profile.regulation || "");
       setPyqSem(user.profile.semester || "");
     }
   }, [user]);
 
+  const handleOverrideChange = (nextDoc: DocumentItem | null) => {
+    setOverrideDoc(nextDoc);
+    if (nextDoc && !docs.some((d) => d.id === nextDoc.id)) {
+      setDocs((prev) => [nextDoc, ...prev]);
+    }
+  };
+
   const handleGenerateMarks = async (e: React.FormEvent) => {
     e.preventDefault();
     setMarksBusy(true);
     setErr("");
+    setMarksHistoryId(null);
     try {
       const res = await apiFetch<{ content: string }>("/api/exam/dynamic-answer", {
         method: "POST",
         body: JSON.stringify({
-          document_id: selectedDocId || null,
+          document_id: effectiveDocId || null,
           question,
           marks,
           language,
@@ -116,6 +154,7 @@ export default function ExamPrepPage() {
         }),
       });
       setMarksResult(res.content);
+      setHistoryRefresh((n) => n + 1);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "Generation failed");
     } finally {
@@ -132,10 +171,14 @@ export default function ExamPrepPage() {
         method: "POST",
         body: JSON.stringify({
           subject: pyqSubject,
+          subject_code: pyqSubjectCode,
           university: pyqUni,
+          college: pyqCollege,
+          department: pyqDept,
           regulation: pyqReg,
           semester: pyqSem,
-          document_id: selectedDocId || null,
+          exam_year: pyqYear,
+          document_id: effectiveDocId || null,
         }),
       });
       setPyqResult(res);
@@ -147,19 +190,21 @@ export default function ExamPrepPage() {
   };
 
   const handleGenerateSheet = async (mode: "important-questions" | "quick-revision") => {
-    if (!selectedDocId) {
+    if (!effectiveDocId) {
       setErr("Please upload and select an indexed PDF first.");
       return;
     }
     setSheetMode(mode);
     setSheetBusy(true);
     setErr("");
+    setSheetHistoryId(null);
     try {
       const res = await apiFetch<{ content: string }>(`/api/exam/${mode}`, {
         method: "POST",
-        body: JSON.stringify({ document_id: selectedDocId, language }),
+        body: JSON.stringify({ document_id: effectiveDocId, language }),
       });
       setSheetResult(res.content);
+      setHistoryRefresh((n) => n + 1);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "Failed to generate sheet");
     } finally {
@@ -175,7 +220,7 @@ export default function ExamPrepPage() {
       const res = await apiFetch<typeof evalResult>("/api/exam/evaluate-answer", {
         method: "POST",
         body: JSON.stringify({
-          document_id: selectedDocId || null,
+          document_id: effectiveDocId || null,
           topic_name: evalTopic,
           question: evalQ,
           marks_allocated: evalMarks,
@@ -184,6 +229,7 @@ export default function ExamPrepPage() {
         }),
       });
       setEvalResult(res);
+      setHistoryRefresh((n) => n + 1);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "Evaluation failed");
     } finally {
@@ -204,7 +250,11 @@ export default function ExamPrepPage() {
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedDocId}
-            onChange={(e) => setSelectedDocId(e.target.value)}
+            onChange={(e) => {
+              setSelectedDocId(e.target.value);
+              const found = docs.find((d) => d.id === e.target.value);
+              if (found && !pyqSubject) setPyqSubject(found.subject_name || found.title);
+            }}
             className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm"
           >
             <option value="">General Subject (No PDF)</option>
@@ -214,6 +264,12 @@ export default function ExamPrepPage() {
               </option>
             ))}
           </select>
+          <PlusPdfPicker
+            defaultDocTitle={docs.find((d) => d.id === selectedDocId)?.title}
+            selectedOverride={overrideDoc}
+            onSelectOverride={handleOverrideChange}
+            placement="bottom"
+          />
           <select
             value={language}
             onChange={(e) => setLanguage(e.target.value)}
@@ -265,6 +321,19 @@ export default function ExamPrepPage() {
 
       {tab === "marks" && (
         <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5">
+          <HistoryDrawer
+            featureType="marks_answer"
+            activeDocId={effectiveDocId || null}
+            refreshTrigger={historyRefresh}
+            label="Marks Answer History"
+            onSelect={(item: LearningHistoryDetail) => {
+              setQuestion(item.question || "");
+              setMarksResult(item.answer_markdown);
+              setMarksHistoryId(item.id);
+              const metaMarks = Number((item.metadata || {}).marks);
+              if (!Number.isNaN(metaMarks) && metaMarks > 0) setMarks(metaMarks);
+            }}
+          />
           <form onSubmit={handleGenerateMarks} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -342,6 +411,16 @@ export default function ExamPrepPage() {
           {marksResult && (
             <div className="pt-4 border-t border-slate-100">
               <MarkdownRenderer content={marksResult} />
+              <DownloadPdfButton
+                title={`${marks}-Mark Answer: ${question || effectiveSubject}`}
+                featureType="marks_answer"
+                subjectName={effectiveSubject}
+                topicName={question}
+                question={question}
+                answerMarkdown={marksResult}
+                historyId={marksHistoryId}
+                metadata={{ marks }}
+              />
             </div>
           )}
         </div>
@@ -354,13 +433,31 @@ export default function ExamPrepPage() {
               required
               value={pyqSubject}
               onChange={(e) => setPyqSubject(e.target.value)}
-              placeholder="Subject (e.g. DBMS)"
+              placeholder="Subject Name (e.g. Cloud Computing)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+            />
+            <input
+              value={pyqSubjectCode}
+              onChange={(e) => setPyqSubjectCode(e.target.value)}
+              placeholder="Subject Code (e.g. CCS335)"
               className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
             />
             <input
               value={pyqUni}
               onChange={(e) => setPyqUni(e.target.value)}
               placeholder="University (e.g. Anna University)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+            />
+            <input
+              value={pyqCollege}
+              onChange={(e) => setPyqCollege(e.target.value)}
+              placeholder="College / Autonomous (optional)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+            />
+            <input
+              value={pyqDept}
+              onChange={(e) => setPyqDept(e.target.value)}
+              placeholder="Department (e.g. CSE)"
               className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
             />
             <input
@@ -373,6 +470,12 @@ export default function ExamPrepPage() {
               value={pyqSem}
               onChange={(e) => setPyqSem(e.target.value)}
               placeholder="Semester (e.g. 5)"
+              className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+            />
+            <input
+              value={pyqYear}
+              onChange={(e) => setPyqYear(e.target.value)}
+              placeholder="Exam Year (e.g. 2024)"
               className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
             />
             <button
@@ -399,38 +502,80 @@ export default function ExamPrepPage() {
                 ) : (
                   <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 )}
-                <div>
+                <div className="space-y-2">
                   <div className="font-semibold">{pyqResult.message}</div>
-                  {pyqResult.suggested_search_links?.map((l) => (
-                    <a
-                      key={l.url}
-                      href={l.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 mt-2 text-xs font-bold underline"
-                    >
-                      {l.label} <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  ))}
+                  {pyqResult.suggested_search_links && pyqResult.suggested_search_links.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {pyqResult.suggested_search_links.map((l) => (
+                        <a
+                          key={l.url}
+                          href={l.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 border border-slate-200 text-xs font-semibold text-emerald-800 hover:bg-white"
+                        >
+                          {l.label} <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
               {pyqResult.papers.map((p, idx) => (
-                <div key={idx} className="p-4 rounded-xl border border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="font-bold text-slate-900">{p.title}</div>
-                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-semibold">
-                      {p.year}
-                    </span>
+                <div key={idx} className="p-4 rounded-xl border border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-slate-900">{p.title}</div>
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        {[p.university, p.subject, p.regulation].filter(Boolean).join(" • ")}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                          p.source_type === "official_university"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-slate-100 text-slate-700"
+                        }`}
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        {p.source_type === "official_university"
+                          ? "Official University"
+                          : "Third-Party Archive"}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                        {p.year}
+                      </span>
+                    </div>
                   </div>
-                  <a
-                    href={p.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs text-emerald-700 font-semibold hover:underline"
-                  >
-                    Verified Source Link <ExternalLink className="w-3 h-3" />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <a
+                      href={p.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs text-emerald-700 font-semibold hover:underline"
+                    >
+                      {p.is_pdf ? "View PDF Source" : "Open Source Page"} <ExternalLink className="w-3 h-3" />
+                    </a>
+                    {p.is_pdf && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadAuthenticatedPdf(
+                            `/api/exam/pyq-download?url=${encodeURIComponent(p.url)}`,
+                            p.title || "previous_year_paper"
+                          ).catch((e) =>
+                            setErr(e instanceof Error ? e.message : "Could not download remote PDF")
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                      >
+                        <Download className="w-3 h-3" />
+                        Download PDF
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
 
@@ -452,6 +597,30 @@ export default function ExamPrepPage() {
 
       {tab === "important" && (
         <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5">
+          <div className="flex flex-wrap gap-2">
+            <HistoryDrawer
+              featureType="important_questions"
+              activeDocId={effectiveDocId || null}
+              refreshTrigger={historyRefresh}
+              label="Important Qs History"
+              onSelect={(item: LearningHistoryDetail) => {
+                setSheetMode("important-questions");
+                setSheetResult(item.answer_markdown);
+                setSheetHistoryId(item.id);
+              }}
+            />
+            <HistoryDrawer
+              featureType="quick_revision"
+              activeDocId={effectiveDocId || null}
+              refreshTrigger={historyRefresh}
+              label="Revision Sheet History"
+              onSelect={(item: LearningHistoryDetail) => {
+                setSheetMode("quick-revision");
+                setSheetResult(item.answer_markdown);
+                setSheetHistoryId(item.id);
+              }}
+            />
+          </div>
           <div className="flex flex-wrap gap-3">
             <button
               onClick={() => handleGenerateSheet("important-questions")}
@@ -479,7 +648,29 @@ export default function ExamPrepPage() {
           {sheetBusy ? (
             <Loader2 className="w-6 h-6 animate-spin text-emerald-600 mx-auto my-10" />
           ) : (
-            sheetResult && <MarkdownRenderer content={sheetResult} />
+            sheetResult && (
+              <div>
+                <MarkdownRenderer content={sheetResult} />
+                <DownloadPdfButton
+                  title={
+                    sheetMode === "important-questions"
+                      ? `Important Questions - ${effectiveSubject}`
+                      : `Quick Revision Cheat Sheet - ${effectiveSubject}`
+                  }
+                  featureType={
+                    sheetMode === "important-questions" ? "important_questions" : "quick_revision"
+                  }
+                  subjectName={effectiveSubject}
+                  topicName={
+                    sheetMode === "important-questions"
+                      ? "Important Questions"
+                      : "Quick Revision"
+                  }
+                  answerMarkdown={sheetResult}
+                  historyId={sheetHistoryId}
+                />
+              </div>
+            )
           )}
         </div>
       )}
@@ -575,6 +766,15 @@ export default function ExamPrepPage() {
                 <div className="font-bold text-slate-900 text-sm mb-2">Improved Model Answer</div>
                 <MarkdownRenderer content={evalResult.feedback.improved_model_answer} />
               </div>
+
+              <DownloadPdfButton
+                title={`Answer Evaluation: ${evalQ || evalTopic || effectiveSubject}`}
+                featureType="answer_evaluation"
+                subjectName={effectiveSubject}
+                topicName={evalTopic || evalQ}
+                question={evalQ}
+                answerMarkdown={`## Estimated Score: ${evalResult.score_awarded} / ${evalResult.feedback.max_marks}\n\n**Verdict:** ${evalResult.feedback.verdict}\n\n### Missing Concepts\n${evalResult.feedback.missing_concepts.map((c) => `- ${c}`).join("\n")}\n\n### Missed Keywords\n${evalResult.feedback.missed_keywords.join(", ")}\n\n### Improved Model Answer\n${evalResult.feedback.improved_model_answer}`}
+              />
             </div>
           )}
         </div>

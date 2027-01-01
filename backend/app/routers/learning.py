@@ -22,8 +22,13 @@ from app.services.ai_service import (
     generate_topic_explanation,
     generate_topic_search_answer,
 )
+from app.services.history_service import save_learning_history
 from app.services.pdf_processor import render_page_images
-from app.services.rag_service import get_pages_chunks, retrieve_relevant_chunks
+from app.services.rag_service import (
+    get_all_document_chunks_balanced,
+    get_pages_chunks,
+    retrieve_relevant_chunks,
+)
 from app.services.youtube_service import recommend_youtube_videos
 
 router = APIRouter(prefix="/api/learning", tags=["learning"])
@@ -57,10 +62,26 @@ async def full_pdf_explanation(
     is_default_lang = payload.language.lower() in ("auto", "english")
 
     if doc.full_summary_cache and is_default_lang and not payload.force_refresh:
-        return {"document_id": doc.id, "content": doc.full_summary_cache, "cached": True}
+        hist = await save_learning_history(
+            db,
+            user_id=current_user.id,
+            document_id=doc.id,
+            feature_type="full_summary",
+            title=f"Full PDF Summary: {doc.title}",
+            document_title=doc.title,
+            subject_name=doc.subject_name or doc.title,
+            topic_name="Complete PDF",
+            answer_markdown=doc.full_summary_cache,
+            metadata={"language": payload.language, "page_count": doc.page_count},
+        )
+        return {
+            "document_id": doc.id,
+            "history_id": hist.id,
+            "content": doc.full_summary_cache,
+            "cached": True,
+        }
 
     units_lines = []
-    excerpts_lines = []
     for unit in sorted(doc.units, key=lambda u: u.unit_number):
         topic_titles = [
             f"{t.title} (pp. {t.page_start}-{t.page_end})"
@@ -70,20 +91,16 @@ async def full_pdf_explanation(
             f"Unit {unit.unit_number}: {unit.title} (Pages {unit.page_start}–{unit.page_end})\n  Topics: "
             + "; ".join(topic_titles)
         )
-        chunks = await get_pages_chunks(
-            db, doc.id, unit.page_start, unit.page_end, max_chars=4500
-        )
-        excerpts_lines.append(
-            f"--- Unit {unit.unit_number}: {unit.title} ---\n"
-            + "\n".join(c.content[:1100] for c in chunks[:4])
-        )
+
+    balanced_chunks = await get_all_document_chunks_balanced(db, doc.id, max_chars=34000)
+    excerpts_text = "\n\n".join(c.content for c in balanced_chunks)
 
     try:
         summary = await generate_full_pdf_explanation(
             doc_title=doc.title,
             subject_name=doc.subject_name,
             units_summary="\n".join(units_lines),
-            representative_excerpts="\n\n".join(excerpts_lines)[:28000],
+            representative_excerpts=excerpts_text,
             language=payload.language,
         )
     except AIServiceError as exc:
@@ -93,7 +110,24 @@ async def full_pdf_explanation(
         doc.full_summary_cache = summary
         await db.commit()
 
-    return {"document_id": doc.id, "content": summary, "cached": False}
+    hist = await save_learning_history(
+        db,
+        user_id=current_user.id,
+        document_id=doc.id,
+        feature_type="full_summary",
+        title=f"Full PDF Summary: {doc.title}",
+        document_title=doc.title,
+        subject_name=doc.subject_name or doc.title,
+        topic_name="Complete PDF",
+        answer_markdown=summary,
+        metadata={"language": payload.language, "page_count": doc.page_count},
+    )
+    return {
+        "document_id": doc.id,
+        "history_id": hist.id,
+        "content": summary,
+        "cached": False,
+    }
 
 
 @router.post("/{doc_id}/explain-topic")
@@ -135,8 +169,26 @@ async def explain_topic(
 
     is_default_lang = payload.language.lower() in ("auto", "english")
     if topic.cached_explanation and is_default_lang and not payload.force_refresh:
+        hist = await save_learning_history(
+            db,
+            user_id=current_user.id,
+            document_id=doc.id,
+            feature_type="topic_deep_dive",
+            title=topic.title,
+            document_title=doc.title,
+            subject_name=doc.subject_name or doc.title,
+            topic_name=topic.title,
+            answer_markdown=topic.cached_explanation,
+            metadata={
+                "topic_id": topic.id,
+                "page_start": topic.page_start,
+                "page_end": topic.page_end,
+                "language": payload.language,
+            },
+        )
         return {
             "topic_id": topic.id,
+            "history_id": hist.id,
             "title": topic.title,
             "page_start": topic.page_start,
             "page_end": topic.page_end,
@@ -146,7 +198,7 @@ async def explain_topic(
         }
 
     chunks = await get_pages_chunks(
-        db, doc.id, topic.page_start, topic.page_end, max_chars=22000
+        db, doc.id, topic.page_start, topic.page_end, max_chars=26000
     )
     pdf_context = "\n\n".join(c.content for c in chunks)
 
@@ -185,8 +237,26 @@ async def explain_topic(
         topic.cached_explanation = explanation
         await db.commit()
 
+    hist = await save_learning_history(
+        db,
+        user_id=current_user.id,
+        document_id=doc.id,
+        feature_type="topic_deep_dive",
+        title=topic.title,
+        document_title=doc.title,
+        subject_name=doc.subject_name or doc.title,
+        topic_name=topic.title,
+        answer_markdown=explanation,
+        metadata={
+            "topic_id": topic.id,
+            "page_start": topic.page_start,
+            "page_end": topic.page_end,
+            "language": payload.language,
+        },
+    )
     return {
         "topic_id": topic.id,
+        "history_id": hist.id,
         "title": topic.title,
         "page_start": topic.page_start,
         "page_end": topic.page_end,
@@ -303,7 +373,20 @@ async def search_individual_topic(
     except AIServiceError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    return {"query": payload.query, "cited_pages": pages_hit, "content": answer}
+    hist = await save_learning_history(
+        db,
+        user_id=current_user.id,
+        document_id=doc.id,
+        feature_type="topic_search",
+        title=f"Topic Search: {payload.query}",
+        document_title=doc.title,
+        subject_name=doc.subject_name or doc.title,
+        topic_name=payload.query,
+        question=payload.query,
+        answer_markdown=answer,
+        metadata={"cited_pages": pages_hit, "language": payload.language},
+    )
+    return {"query": payload.query, "cited_pages": pages_hit, "history_id": hist.id, "content": answer}
 
 
 @router.post("/real-world-examples")
@@ -314,15 +397,16 @@ async def real_world_examples(
     db: AsyncSession = Depends(get_db),
 ):
     pdf_context = ""
+    doc_obj: Document | None = None
     if document_id:
         res = await db.execute(
             select(Document).where(
                 Document.id == document_id, Document.user_id == current_user.id, Document.status == "ready"
             )
         )
-        doc = res.scalar_one_or_none()
-        if doc:
-            chunks = await retrieve_relevant_chunks(db, doc.id, payload.topic, top_k=4)
+        doc_obj = res.scalar_one_or_none()
+        if doc_obj:
+            chunks = await retrieve_relevant_chunks(db, doc_obj.id, payload.topic, top_k=4)
             pdf_context = "\n\n".join(c.content for c in chunks)
 
     try:
@@ -335,7 +419,20 @@ async def real_world_examples(
     except AIServiceError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    return {"topic": payload.topic, "domain": payload.domain, "content": content}
+    hist = await save_learning_history(
+        db,
+        user_id=current_user.id,
+        document_id=doc_obj.id if doc_obj else None,
+        feature_type="real_world_examples",
+        title=f"Real-World Example: {payload.topic}",
+        document_title=doc_obj.title if doc_obj else "",
+        subject_name=(doc_obj.subject_name or doc_obj.title) if doc_obj else "General",
+        topic_name=payload.topic,
+        question=f"{payload.topic} ({payload.domain})",
+        answer_markdown=content,
+        metadata={"domain": payload.domain, "language": payload.language},
+    )
+    return {"topic": payload.topic, "domain": payload.domain, "history_id": hist.id, "content": content}
 
 
 @router.get("/youtube")

@@ -14,7 +14,7 @@ import {
   CheckCircle2,
   AlertCircle,
 } from "lucide-react";
-import { API_BASE_URL, apiFetch, getStoredToken } from "@/lib/api";
+import { API_BASE_URL, apiFetch, formatRelativeDate, getStoredToken } from "@/lib/api";
 import { DocumentDetail, DocumentItem } from "@/lib/types";
 import StructureEditorModal from "@/components/StructureEditorModal";
 
@@ -30,6 +30,7 @@ export default function DocumentsPage() {
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [editingDoc, setEditingDoc] = useState<DocumentDetail | null>(null);
 
@@ -153,6 +154,7 @@ export default function DocumentsPage() {
 
   const handleDelete = async (docId: string) => {
     await apiFetch(`/api/documents/${docId}`, { method: "DELETE" });
+    setConfirmDeleteId(null);
     await fetchDocs();
   };
 
@@ -164,10 +166,10 @@ export default function DocumentsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-slate-900">My Private PDFs &amp; Study Materials</h1>
+        <h1 className="text-2xl font-bold text-slate-900">My PDFs – Persistent Library</h1>
         <p className="text-sm text-slate-500 mt-1 flex items-center gap-1.5">
           <Lock className="w-3.5 h-3.5 text-emerald-600" />
-          Uploaded textbooks and notes are stored privately and accessible only to your account.
+          Every uploaded textbook and note is saved privately to your account—reopen any PDF anytime.
         </p>
       </div>
 
@@ -255,7 +257,11 @@ export default function DocumentsPage() {
                       <h3 className="font-bold text-slate-900">{doc.title}</h3>
                       <p className="text-xs text-slate-500">
                         {doc.subject_name || doc.original_filename} •{" "}
+                        {doc.page_count ? `${doc.page_count} pages • ` : ""}
                         {(doc.file_size_bytes / (1024 * 1024)).toFixed(2)} MB
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Uploaded {formatRelativeDate(doc.created_at)}
                       </p>
                     </div>
                   </div>
@@ -328,13 +334,30 @@ export default function DocumentsPage() {
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                 </button>
-                <button
-                  onClick={() => handleDelete(doc.id)}
-                  className="ml-auto inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-medium text-red-600 hover:bg-red-50"
-                  title="Delete private PDF"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {confirmDeleteId === doc.id ? (
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <button
+                      onClick={() => handleDelete(doc.id)}
+                      className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700"
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setConfirmDeleteId(doc.id)}
+                    className="ml-auto inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-medium text-red-600 hover:bg-red-50"
+                    title="Delete private PDF"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           ))}

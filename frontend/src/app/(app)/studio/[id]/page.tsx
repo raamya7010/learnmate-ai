@@ -14,6 +14,7 @@ import {
   Globe2,
   GraduationCap,
   History,
+  Download,
   Layers,
   Loader2,
   MessageSquare,
@@ -25,11 +26,27 @@ import {
   Youtube,
   ExternalLink,
 } from "lucide-react";
-import { apiFetch, fetchPrivatePdfBlobUrl, streamChat } from "@/lib/api";
-import { ChatMessageItem, ChatSessionItem, DocumentDetail, TopicItem } from "@/lib/types";
+import {
+  apiFetch,
+  decodeHtmlEntities,
+  downloadAuthenticatedPdf,
+  fetchPrivatePdfBlobUrl,
+  streamChat,
+} from "@/lib/api";
+import {
+  ChatMessageItem,
+  ChatSessionItem,
+  DocumentDetail,
+  DocumentItem,
+  LearningHistoryDetail,
+  TopicItem,
+} from "@/lib/types";
 import MarkdownRenderer from "@/components/MarkdownRenderer";
 import VoiceControls from "@/components/VoiceControls";
 import StructureEditorModal from "@/components/StructureEditorModal";
+import HistoryDrawer from "@/components/HistoryDrawer";
+import DownloadPdfButton from "@/components/DownloadPdfButton";
+import PlusPdfPicker from "@/components/PlusPdfPicker";
 
 type StudioTab = "topic" | "full_pdf" | "chat" | "search_examples" | "marks";
 
@@ -47,20 +64,25 @@ function StudioContent() {
 
   const [tab, setTab] = useState<StudioTab>("topic");
   const [language, setLanguage] = useState("auto");
+  const [overrideDoc, setOverrideDoc] = useState<DocumentItem | null>(null);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
 
   // Topic Deep Dive State
   const [activeTopic, setActiveTopic] = useState<TopicItem | null>(null);
   const [topicExplanation, setTopicExplanation] = useState("");
+  const [topicHistoryId, setTopicHistoryId] = useState<string | null>(null);
   const [topicBusy, setTopicBusy] = useState(false);
   const [ytVideos, setYtVideos] = useState<{
     configured: boolean;
     direct_search_url: string;
+    quick_search_links?: { label: string; url: string }[];
     videos: { video_id: string; title: string; channel: string; thumbnail: string; url: string }[];
     message?: string;
   } | null>(null);
 
   // Full PDF Summary State
   const [fullSummary, setFullSummary] = useState("");
+  const [fullHistoryId, setFullHistoryId] = useState<string | null>(null);
   const [fullBusy, setFullBusy] = useState(false);
 
   // Chat State
@@ -77,6 +99,8 @@ function StudioContent() {
   // Topic Search & Real-World Examples State
   const [searchQuery, setSearchQuery] = useState("");
   const [searchAnswer, setSearchAnswer] = useState("");
+  const [searchHistoryId, setSearchHistoryId] = useState<string | null>(null);
+  const [searchModeLabel, setSearchModeLabel] = useState<"topic_search" | "real_world_examples">("topic_search");
   const [searchBusy, setSearchBusy] = useState(false);
   const [exampleDomain, setExampleDomain] = useState("auto");
 
@@ -84,9 +108,13 @@ function StudioContent() {
   const [marksQ, setMarksQ] = useState("");
   const [marksVal, setMarksVal] = useState(10);
   const [marksAnswer, setMarksAnswer] = useState("");
+  const [marksHistoryId, setMarksHistoryId] = useState<string | null>(null);
   const [marksBusy, setMarksBusy] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState("");
+  const effectiveDocId = overrideDoc?.id || docId;
+  const effectiveDocTitle = overrideDoc?.title || doc?.title || "Document";
+  const effectiveSubject = overrideDoc?.subject_name || overrideDoc?.title || doc?.subject_name || doc?.title || "";
 
   const loadDocument = useCallback(async () => {
     try {
@@ -137,17 +165,27 @@ function StudioContent() {
   const loadChatSessions = useCallback(async () => {
     setSessionsLoading(true);
     try {
-      const qs = historyScope === "doc" ? `?document_id=${encodeURIComponent(docId)}` : "";
+      const targetId = overrideDoc?.id || docId;
+      const qs = historyScope === "doc" ? `?document_id=${encodeURIComponent(targetId)}` : "";
       const list = await apiFetch<ChatSessionItem[]>(`/api/chat/sessions${qs}`);
       const filtered =
-        historyScope === "doc" ? list.filter((s) => s.document_id === docId) : list;
+        historyScope === "doc" ? list.filter((s) => s.document_id === targetId) : list;
       setChatSessions(filtered);
     } catch {
       // non-fatal
     } finally {
       setSessionsLoading(false);
     }
-  }, [docId, historyScope]);
+  }, [docId, overrideDoc?.id, historyScope]);
+
+  const handleOverrideChange = (nextDoc: DocumentItem | null) => {
+    setOverrideDoc(nextDoc);
+    // Keep contexts isolated when switching the additional PDF
+    setSessionId(null);
+    setMessages([]);
+    setFullSummary("");
+    setFullHistoryId(null);
+  };
 
   useEffect(() => {
     loadChatSessions();
@@ -212,6 +250,7 @@ function StudioContent() {
     setPdfPage(topic.page_start);
     setTopicBusy(true);
     setErrorMsg("");
+    setTopicHistoryId(null);
     setYtVideos(null);
     try {
       const res = await apiFetch<{ content: string; progress_status: string }>(
@@ -227,6 +266,7 @@ function StudioContent() {
         }
       );
       setTopicExplanation(res.content);
+      setHistoryRefresh((n) => n + 1);
       await loadDocument();
 
       // Load YouTube recommendations in parallel
@@ -268,12 +308,14 @@ function StudioContent() {
     setTab("full_pdf");
     setFullBusy(true);
     setErrorMsg("");
+    setFullHistoryId(null);
     try {
-      const res = await apiFetch<{ content: string }>(`/api/learning/${docId}/full-summary`, {
+      const res = await apiFetch<{ content: string }>(`/api/learning/${effectiveDocId}/full-summary`, {
         method: "POST",
         body: JSON.stringify({ language, force_refresh: forceRefresh }),
       });
       setFullSummary(res.content);
+      setHistoryRefresh((n) => n + 1);
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : "Failed to summarize PDF");
     } finally {
@@ -293,7 +335,7 @@ function StudioContent() {
     await streamChat(
       {
         session_id: sessionId,
-        document_id: docId,
+        document_id: effectiveDocId,
         message: q,
         language,
       },
@@ -341,16 +383,19 @@ function StudioContent() {
     if (!searchQuery.trim()) return;
     setSearchBusy(true);
     setErrorMsg("");
+    setSearchHistoryId(null);
+    setSearchModeLabel("topic_search");
     try {
       const res = await apiFetch<{ content: string; cited_pages: number[] }>(
-        `/api/learning/${docId}/search-topic`,
+        `/api/learning/${effectiveDocId}/search-topic`,
         {
           method: "POST",
           body: JSON.stringify({ query: searchQuery, language }),
         }
       );
       setSearchAnswer(res.content);
-      if (res.cited_pages?.[0]) setPdfPage(res.cited_pages[0]);
+      setHistoryRefresh((n) => n + 1);
+      if (effectiveDocId === docId && res.cited_pages?.[0]) setPdfPage(res.cited_pages[0]);
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : "Topic search failed");
     } finally {
@@ -363,15 +408,18 @@ function StudioContent() {
     if (!topicText) return;
     setSearchBusy(true);
     setErrorMsg("");
+    setSearchHistoryId(null);
+    setSearchModeLabel("real_world_examples");
     try {
       const res = await apiFetch<{ content: string }>(
-        `/api/learning/real-world-examples?document_id=${docId}`,
+        `/api/learning/real-world-examples?document_id=${effectiveDocId}`,
         {
           method: "POST",
           body: JSON.stringify({ topic: topicText, domain: exampleDomain, language }),
         }
       );
       setSearchAnswer(res.content);
+      setHistoryRefresh((n) => n + 1);
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : "Example generation failed");
     } finally {
@@ -385,13 +433,14 @@ function StudioContent() {
     if (!q) return;
     setMarksBusy(true);
     setErrorMsg("");
+    setMarksHistoryId(null);
     try {
       const res = await apiFetch<{ content: string; cited_pages: number[] }>(
         `/api/exam/dynamic-answer`,
         {
           method: "POST",
           body: JSON.stringify({
-            document_id: docId,
+            document_id: effectiveDocId,
             question: q,
             marks: marksVal,
             language,
@@ -400,7 +449,8 @@ function StudioContent() {
         }
       );
       setMarksAnswer(res.content);
-      if (res.cited_pages?.[0]) setPdfPage(res.cited_pages[0]);
+      setHistoryRefresh((n) => n + 1);
+      if (effectiveDocId === docId && res.cited_pages?.[0]) setPdfPage(res.cited_pages[0]);
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : "Failed to generate marks answer");
     } finally {
@@ -680,13 +730,45 @@ function StudioContent() {
                       </div>
                     </div>
 
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+                      <HistoryDrawer
+                        featureType="topic_deep_dive"
+                        activeDocId={docId}
+                        refreshTrigger={historyRefresh}
+                        label="Topic History"
+                        onSelect={(item: LearningHistoryDetail) => {
+                          setTopicExplanation(item.answer_markdown);
+                          setTopicHistoryId(item.id);
+                          const topicIdMeta = item.metadata?.topic_id;
+                          const allTopics = doc.units.flatMap((u) => u.topics);
+                          const found =
+                            (typeof topicIdMeta === "string" &&
+                              allTopics.find((t) => t.id === topicIdMeta)) ||
+                            (item.topic_name &&
+                              allTopics.find((t) => t.title === item.topic_name)) ||
+                            null;
+                          if (found) setActiveTopic(found);
+                        }}
+                      />
+                    </div>
+
                     {topicBusy ? (
                       <div className="py-12 flex flex-col items-center gap-2 text-xs text-slate-500">
                         <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
                         Analyzing PDF pages, tables &amp; diagrams...
                       </div>
                     ) : topicExplanation ? (
-                      <MarkdownRenderer content={topicExplanation} onPageClick={jumpToPage} />
+                      <>
+                        <MarkdownRenderer content={topicExplanation} onPageClick={jumpToPage} />
+                        <DownloadPdfButton
+                          title={`Topic Explanation: ${activeTopic.title}`}
+                          featureType="topic_deep_dive"
+                          subjectName={doc.subject_name || doc.title}
+                          topicName={activeTopic.title}
+                          answerMarkdown={topicExplanation}
+                          historyId={topicHistoryId}
+                        />
+                      </>
                     ) : (
                       <div className="py-10 text-center text-sm text-slate-500">
                         Click <strong>Explain Topic in Detail</strong> or pick any topic on the left
@@ -706,9 +788,9 @@ function StudioContent() {
                             href={ytVideos.direct_search_url}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-xs text-emerald-700 font-semibold hover:underline"
+                            className="text-xs text-emerald-700 font-semibold hover:underline inline-flex items-center gap-1"
                           >
-                            Search YouTube →
+                            Search YouTube <ExternalLink className="w-3 h-3" />
                           </a>
                         </div>
                         {ytVideos.videos.length > 0 ? (
@@ -724,23 +806,42 @@ function StudioContent() {
                                 {v.thumbnail && (
                                   <img
                                     src={v.thumbnail}
-                                    alt={v.title}
+                                    alt={decodeHtmlEntities(v.title)}
                                     className="w-16 h-11 object-cover rounded-lg shrink-0"
                                   />
                                 )}
                                 <div className="min-w-0">
                                   <div className="text-xs font-semibold text-slate-800 line-clamp-2">
-                                    {v.title}
+                                    {decodeHtmlEntities(v.title)}
                                   </div>
                                   <div className="text-[10px] text-slate-500 truncate">
-                                    {v.channel}
+                                    {decodeHtmlEntities(v.channel)}
                                   </div>
                                 </div>
                               </a>
                             ))}
                           </div>
                         ) : (
-                          <p className="text-xs text-slate-500">{ytVideos.message}</p>
+                          <div className="space-y-2">
+                            <p className="text-xs text-slate-500">{ytVideos.message}</p>
+                            {ytVideos.quick_search_links && ytVideos.quick_search_links.length > 0 && (
+                              <div className="flex flex-wrap gap-2">
+                                {ytVideos.quick_search_links.map((ql) => (
+                                  <a
+                                    key={ql.url}
+                                    href={ql.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-medium text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50"
+                                  >
+                                    <Youtube className="w-3.5 h-3.5 text-red-600" />
+                                    {ql.label}
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </div>
                     )}
@@ -755,17 +856,42 @@ function StudioContent() {
 
             {tab === "full_pdf" && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                  <h2 className="font-bold text-slate-900 text-sm">
-                    Complete PDF Explanation (Unit-by-Unit)
-                  </h2>
-                  <button
-                    onClick={() => handleFullSummary(true)}
-                    disabled={fullBusy}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50"
-                  >
-                    Regenerate
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <div>
+                    <h2 className="font-bold text-slate-900 text-sm">
+                      Complete PDF Explanation (Unit-by-Unit)
+                    </h2>
+                    {overrideDoc && (
+                      <div className="text-[11px] text-emerald-700 font-medium">
+                        Using additional PDF: {overrideDoc.title}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <PlusPdfPicker
+                      defaultDocTitle={doc.title}
+                      selectedOverride={overrideDoc}
+                      onSelectOverride={handleOverrideChange}
+                      placement="bottom"
+                    />
+                    <HistoryDrawer
+                      featureType="full_summary"
+                      activeDocId={effectiveDocId}
+                      refreshTrigger={historyRefresh}
+                      label="Summary History"
+                      onSelect={(item: LearningHistoryDetail) => {
+                        setFullSummary(item.answer_markdown);
+                        setFullHistoryId(item.id);
+                      }}
+                    />
+                    <button
+                      onClick={() => handleFullSummary(true)}
+                      disabled={fullBusy}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50"
+                    >
+                      Regenerate
+                    </button>
+                  </div>
                 </div>
                 {fullBusy ? (
                   <div className="py-12 flex flex-col items-center gap-2 text-xs text-slate-500">
@@ -773,7 +899,19 @@ function StudioContent() {
                     Synthesizing complete PDF across all units...
                   </div>
                 ) : (
-                  <MarkdownRenderer content={fullSummary} onPageClick={jumpToPage} />
+                  fullSummary && (
+                    <>
+                      <MarkdownRenderer content={fullSummary} onPageClick={jumpToPage} />
+                      <DownloadPdfButton
+                        title={`Full PDF Explanation - ${effectiveDocTitle}`}
+                        featureType="full_summary"
+                        subjectName={effectiveSubject}
+                        topicName={effectiveDocTitle}
+                        answerMarkdown={fullSummary}
+                        historyId={fullHistoryId}
+                      />
+                    </>
+                  )
                 )}
               </div>
             )}
@@ -806,14 +944,34 @@ function StudioContent() {
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleNewChat}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-semibold hover:bg-emerald-100 transition-colors"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    New Chat
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {sessionId && messages.length > 0 && !chatStreaming && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadAuthenticatedPdf(
+                            `/api/chat/sessions/${sessionId}/pdf`,
+                            `${effectiveSubject || "LearnMate"}_chat_session`
+                          ).catch((err) =>
+                            setErrorMsg(err instanceof Error ? err.message : "Download failed")
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        title="Download this chat conversation as PDF"
+                      >
+                        <Download className="w-3.5 h-3.5 text-emerald-600" />
+                        PDF
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleNewChat}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-semibold hover:bg-emerald-100 transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      New Chat
+                    </button>
+                  </div>
                 </div>
 
                 {/* Collapsible Chat History List */}
@@ -878,14 +1036,34 @@ function StudioContent() {
                                   {formatChatDate(s.updated_at)}
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={(e) => handleDeleteSession(e, s.id)}
-                                title="Delete chat"
-                                className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    downloadAuthenticatedPdf(
+                                      `/api/chat/sessions/${s.id}/pdf`,
+                                      s.title || "chat_history"
+                                    ).catch((err) =>
+                                      setErrorMsg(
+                                        err instanceof Error ? err.message : "Download failed"
+                                      )
+                                    );
+                                  }}
+                                  title="Download chat as PDF"
+                                  className="p-1 rounded text-slate-400 hover:text-emerald-700 hover:bg-emerald-50"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteSession(e, s.id)}
+                                  title="Delete chat"
+                                  className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           );
                         })}
@@ -949,11 +1127,17 @@ function StudioContent() {
                 </div>
 
                 <form onSubmit={handleSendChat} className="pt-2 border-t border-slate-100 flex gap-2 items-center">
+                  <PlusPdfPicker
+                    defaultDocTitle={doc.title}
+                    selectedOverride={overrideDoc}
+                    onSelectOverride={handleOverrideChange}
+                    placement="top"
+                  />
                   <VoiceControls onTranscript={(txt) => setChatInput(txt)} />
                   <input
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Ask in English, Tanglish, Tamil, Hindi..."
+                    placeholder={`Ask about ${effectiveDocTitle} (English, Tanglish, Tamil, Hindi...)`}
                     className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-emerald-500"
                   />
                   <button
@@ -969,6 +1153,40 @@ function StudioContent() {
 
             {tab === "search_examples" && (
               <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <HistoryDrawer
+                      featureType="topic_search"
+                      activeDocId={effectiveDocId}
+                      refreshTrigger={historyRefresh}
+                      label="Search History"
+                      onSelect={(item: LearningHistoryDetail) => {
+                        setSearchQuery(item.question || "");
+                        setSearchAnswer(item.answer_markdown);
+                        setSearchHistoryId(item.id);
+                        setSearchModeLabel("topic_search");
+                      }}
+                    />
+                    <HistoryDrawer
+                      featureType="real_world_examples"
+                      activeDocId={effectiveDocId}
+                      refreshTrigger={historyRefresh}
+                      label="Examples History"
+                      onSelect={(item: LearningHistoryDetail) => {
+                        setSearchQuery(item.topic_name || item.question || "");
+                        setSearchAnswer(item.answer_markdown);
+                        setSearchHistoryId(item.id);
+                        setSearchModeLabel("real_world_examples");
+                      }}
+                    />
+                  </div>
+                  <PlusPdfPicker
+                    defaultDocTitle={doc.title}
+                    selectedOverride={overrideDoc}
+                    onSelectOverride={handleOverrideChange}
+                    placement="bottom"
+                  />
+                </div>
                 <form onSubmit={handleTopicSearch} className="space-y-3">
                   <input
                     value={searchQuery}
@@ -1010,7 +1228,22 @@ function StudioContent() {
                   <Loader2 className="w-6 h-6 animate-spin text-emerald-600 mx-auto my-8" />
                 ) : (
                   searchAnswer && (
-                    <MarkdownRenderer content={searchAnswer} onPageClick={jumpToPage} />
+                    <>
+                      <MarkdownRenderer content={searchAnswer} onPageClick={jumpToPage} />
+                      <DownloadPdfButton
+                        title={
+                          searchModeLabel === "real_world_examples"
+                            ? `Real-World Examples: ${searchQuery || activeTopic?.title || effectiveDocTitle}`
+                            : `Topic Search: ${searchQuery}`
+                        }
+                        featureType={searchModeLabel}
+                        subjectName={effectiveSubject}
+                        topicName={searchQuery || activeTopic?.title || ""}
+                        question={searchQuery}
+                        answerMarkdown={searchAnswer}
+                        historyId={searchHistoryId}
+                      />
+                    </>
                   )
                 )}
               </div>
@@ -1018,6 +1251,25 @@ function StudioContent() {
 
             {tab === "marks" && (
               <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <HistoryDrawer
+                    featureType="marks_answer"
+                    activeDocId={effectiveDocId}
+                    refreshTrigger={historyRefresh}
+                    label="Marks Answer History"
+                    onSelect={(item: LearningHistoryDetail) => {
+                      setMarksQ(item.question || "");
+                      setMarksAnswer(item.answer_markdown);
+                      setMarksHistoryId(item.id);
+                    }}
+                  />
+                  <PlusPdfPicker
+                    defaultDocTitle={doc.title}
+                    selectedOverride={overrideDoc}
+                    onSelectOverride={handleOverrideChange}
+                    placement="bottom"
+                  />
+                </div>
                 <form onSubmit={handleQuickMarks} className="space-y-3">
                   <input
                     value={marksQ}
@@ -1029,7 +1281,7 @@ function StudioContent() {
                     }
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
                   />
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 flex-wrap">
                     <label className="text-xs font-semibold text-slate-700">Marks (any):</label>
                     <input
                       type="number"
@@ -1068,7 +1320,19 @@ function StudioContent() {
                   <Loader2 className="w-6 h-6 animate-spin text-emerald-600 mx-auto my-8" />
                 ) : (
                   marksAnswer && (
-                    <MarkdownRenderer content={marksAnswer} onPageClick={jumpToPage} />
+                    <>
+                      <MarkdownRenderer content={marksAnswer} onPageClick={jumpToPage} />
+                      <DownloadPdfButton
+                        title={`${marksVal}-Mark Answer: ${marksQ || activeTopic?.title || effectiveDocTitle}`}
+                        featureType="marks_answer"
+                        subjectName={effectiveSubject}
+                        topicName={marksQ || activeTopic?.title || ""}
+                        question={marksQ || activeTopic?.title || ""}
+                        answerMarkdown={marksAnswer}
+                        historyId={marksHistoryId}
+                        metadata={{ marks: marksVal }}
+                      />
+                    </>
                   )
                 )}
               </div>

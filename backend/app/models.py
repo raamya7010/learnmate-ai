@@ -324,3 +324,30 @@ class YoutubeCache(Base):
     query: Mapped[str] = mapped_column(String(300), default="")
     results_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class LearningHistory(Base):
+    __tablename__ = "learning_history"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    feature_type: Mapped[str] = mapped_column(
+        String(50), index=True, nullable=False
+    )  # topic_deep_dive | full_summary | marks_answer | important_questions | quick_revision | topic_search | real_world_examples | answer_evaluation
+    title: Mapped[str] = mapped_column(String(350), nullable=False)
+    document_title: Mapped[str] = mapped_column(String(255), default="")
+    subject_name: Mapped[str] = mapped_column(String(200), default="")
+    topic_name: Mapped[str] = mapped_column(String(300), default="")
+    question: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answer_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    content_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )

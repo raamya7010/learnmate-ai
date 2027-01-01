@@ -127,3 +127,31 @@ export interface ChatSessionItem {
   created_at?: string;
   updated_at: string;
 }
+
+export type LearningFeatureType =
+  | "topic_deep_dive"
+  | "full_summary"
+  | "marks_answer"
+  | "important_questions"
+  | "quick_revision"
+  | "topic_search"
+  | "real_world_examples"
+  | "answer_evaluation";
+
+export interface LearningHistoryItem {
+  id: string;
+  document_id: string | null;
+  feature_type: LearningFeatureType;
+  title: string;
+  document_title: string;
+  subject_name: string;
+  topic_name: string;
+  question: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LearningHistoryDetail extends LearningHistoryItem {
+  answer_markdown: string;
+}

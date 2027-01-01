@@ -127,6 +127,90 @@ export async function wakeUpBackend(): Promise<boolean> {
 }
 
 /**
+ * Decode any HTML entities (e.g. &#x36;0m -> 60m) safely for plain-text display.
+ */
+export function decodeHtmlEntities(input: unknown): string {
+  const str = String(input ?? "");
+  if (!str || !str.includes("&")) return str;
+  if (typeof document !== "undefined") {
+    const txt = document.createElement("textarea");
+    txt.innerHTML = str;
+    return txt.value;
+  }
+  return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+export function formatRelativeDate(iso?: string): string {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDate) / 86400000);
+  const timeStr = dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (diffDays === 0) return `Today, ${timeStr}`;
+  if (diffDays === 1) return `Yesterday, ${timeStr}`;
+  return `${dt.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })}, ${timeStr}`;
+}
+
+/**
+ * Authenticated PDF file download helper.
+ */
+export async function downloadAuthenticatedPdf(
+  path: string,
+  fallbackFilename: string,
+  options: RequestInit = {}
+): Promise<void> {
+  const token = getStoredToken();
+  const headers = new Headers(options.headers || {});
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const resp = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers,
+    credentials: "include",
+  });
+
+  if (!resp.ok) {
+    let msg = `PDF export failed (${resp.status})`;
+    try {
+      const e = await resp.json();
+      msg = e.detail || msg;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(resp.status, msg);
+  }
+
+  const disp = resp.headers.get("content-disposition") || "";
+  const match = disp.match(/filename="?([^"]+)"?/i);
+  const filename = match?.[1] || (fallbackFilename.endsWith(".pdf") ? fallbackFilename : `${fallbackFilename}.pdf`);
+
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
  * Authenticated private PDF fetch -> Object URL for secure in-app viewing.
  */
 export async function fetchPrivatePdfBlobUrl(documentId: string): Promise<string> {

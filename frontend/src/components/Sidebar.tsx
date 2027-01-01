@@ -19,7 +19,7 @@ import { useAuth } from "@/lib/auth-context";
 
 const navItems = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/documents", label: "My PDFs & Notes", icon: FileText },
+  { href: "/documents", label: "My PDFs", icon: FileText },
   { href: "/exam-prep", label: "Exam Prep Hub", icon: GraduationCap },
   { href: "/quizzes", label: "Quizzes & Planner", icon: Target },
   { href: "/profile", label: "Academic Profile", icon: UserCircle },

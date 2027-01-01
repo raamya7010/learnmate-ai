@@ -201,10 +201,24 @@ class ImportantQuestionsRequest(BaseModel):
 
 class PyqSearchRequest(BaseModel):
     subject: str = Field(min_length=2, max_length=200)
+    subject_code: str = ""
     university: str = ""
+    college: str = ""
+    department: str = ""
     regulation: str = ""
     semester: str = ""
+    exam_year: str = ""
     document_id: str | None = None
+
+
+class PdfExportRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=350)
+    feature_type: str = "study_note"
+    subject_name: str = ""
+    topic_name: str = ""
+    question: str | None = None
+    answer_markdown: str = Field(min_length=1)
+    metadata: dict[str, Any] = {}
 
 
 class AnswerEvaluateRequest(BaseModel):

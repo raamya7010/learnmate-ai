@@ -50,13 +50,21 @@ AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_co
 
 
 async def init_db() -> None:
-    """Create database tables and ensure pgvector extension exists on Postgres."""
+    """Create database tables and run idempotent non-destructive migrations."""
     from app import models  # noqa: F401
 
     async with engine.begin() as conn:
         if settings.is_postgres:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
+        if settings.is_postgres:
+            # Ensure composite lookup indexes exist safely without touching existing data
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_learning_history_user_feature "
+                    "ON learning_history (user_id, feature_type, updated_at DESC)"
+                )
+            )
 
 
 async def get_db():

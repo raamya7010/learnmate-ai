@@ -136,8 +136,9 @@ async def get_pages_chunks(
     document_id: str,
     page_start: int,
     page_end: int,
-    max_chars: int = 24000,
+    max_chars: int = 28000,
 ) -> list[DocumentChunk]:
+    """Retrieve chunks across [page_start..page_end] evenly across every page so page 1 never starves later pages."""
     stmt = (
         select(DocumentChunk)
         .where(
@@ -149,12 +150,74 @@ async def get_pages_chunks(
     )
     res = await db.execute(stmt)
     chunks = list(res.scalars().all())
+    if not chunks:
+        return []
 
-    selected: list[DocumentChunk] = []
-    total = 0
+    total_len = sum(len(c.content) for c in chunks)
+    if total_len <= max_chars:
+        return chunks
+
+    # Distribute budget evenly per page across all pages in the range
+    by_page: dict[int, list[DocumentChunk]] = {}
     for ch in chunks:
-        if total + len(ch.content) > max_chars and selected:
-            break
-        selected.append(ch)
-        total += len(ch.content)
+        by_page.setdefault(ch.page_number, []).append(ch)
+
+    num_pages = max(1, len(by_page))
+    per_page_budget = max(500, max_chars // num_pages)
+    selected: list[DocumentChunk] = []
+    running_total = 0
+
+    for pg in sorted(by_page.keys()):
+        pg_used = 0
+        for ch in by_page[pg]:
+            if running_total >= max_chars:
+                break
+            if pg_used >= per_page_budget and pg_used > 0:
+                break
+            selected.append(ch)
+            pg_used += len(ch.content)
+            running_total += len(ch.content)
+
+    return selected
+
+
+async def get_all_document_chunks_balanced(
+    db: AsyncSession,
+    document_id: str,
+    max_chars: int = 36000,
+) -> list[DocumentChunk]:
+    """Fetch balanced chunks covering every page of the entire uploaded PDF."""
+    stmt = (
+        select(DocumentChunk)
+        .where(DocumentChunk.document_id == document_id)
+        .order_by(DocumentChunk.page_number, DocumentChunk.chunk_index)
+    )
+    res = await db.execute(stmt)
+    chunks = list(res.scalars().all())
+    if not chunks:
+        return []
+
+    total_len = sum(len(c.content) for c in chunks)
+    if total_len <= max_chars:
+        return chunks
+
+    by_page: dict[int, list[DocumentChunk]] = {}
+    for ch in chunks:
+        by_page.setdefault(ch.page_number, []).append(ch)
+
+    per_page_budget = max(400, max_chars // max(1, len(by_page)))
+    selected: list[DocumentChunk] = []
+    running_total = 0
+
+    for pg in sorted(by_page.keys()):
+        pg_used = 0
+        for ch in by_page[pg]:
+            if running_total >= max_chars:
+                break
+            if pg_used >= per_page_budget and pg_used > 0:
+                break
+            selected.append(ch)
+            pg_used += len(ch.content)
+            running_total += len(ch.content)
+
     return selected

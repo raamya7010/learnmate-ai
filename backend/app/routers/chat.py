@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +15,7 @@ from app.services.ai_service import (
     detect_language_and_intent,
     stream_chat_answer,
 )
+from app.services.pdf_export_service import build_formatted_pdf, sanitize_filename
 from app.services.rag_service import retrieve_relevant_chunks
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -96,6 +97,59 @@ async def delete_chat_session(
     await db.delete(session)
     await db.commit()
     return {"message": "Chat session deleted."}
+
+
+@router.get("/sessions/{session_id}/pdf")
+async def download_chat_session_pdf(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(
+        select(ChatSession)
+        .options(selectinload(ChatSession.messages))
+        .where(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
+    )
+    session = res.scalar_one_or_none()
+    if not session:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+
+    subject_name = "AI Chat"
+    doc_title = ""
+    if session.document_id:
+        d_res = await db.execute(select(Document).where(Document.id == session.document_id))
+        doc = d_res.scalar_one_or_none()
+        if doc:
+            doc_title = doc.title
+            subject_name = doc.subject_name or doc.title
+
+    md_parts = []
+    for m in session.messages:
+        if m.role == "user":
+            md_parts.append(f"### Student Question\n{m.content}\n")
+        else:
+            cites = (
+                f"\n*Cited Pages: {', '.join(str(p) for p in m.citations)}*"
+                if m.citations
+                else ""
+            )
+            md_parts.append(f"### LearnMate AI Response\n{m.content}{cites}\n\n---\n")
+
+    pdf_bytes = build_formatted_pdf(
+        title=session.title or "AI Study Conversation",
+        feature_type="ai_chat",
+        subject_name=subject_name,
+        topic_name=doc_title or session.title,
+        answer_markdown="\n".join(md_parts) or "Empty conversation.",
+        generated_at=session.updated_at or session.created_at,
+        metadata={"language": session.preferred_language},
+    )
+    fname = sanitize_filename(f"{subject_name}_{session.title}")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @router.post("/stream")

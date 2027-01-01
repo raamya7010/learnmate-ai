@@ -1,13 +1,25 @@
 import asyncio
+import html
 import json
 import re
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 from google import genai
 from google.genai import types
 
 from app.config import get_settings
 
 settings = get_settings()
+
+
+def _unescape_obj(obj: Any) -> Any:
+    """Recursively decode HTML entities (e.g. &#x36;0m -> 60m) in parsed JSON outputs."""
+    if isinstance(obj, str):
+        return html.unescape(obj)
+    if isinstance(obj, list):
+        return [_unescape_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _unescape_obj(v) for k, v in obj.items()}
+    return obj
 
 
 class AIServiceError(Exception):
@@ -402,31 +414,52 @@ async def generate_dynamic_marks_answer(
     profile_summary: str,
     language: str = "auto",
 ) -> str:
-    if marks <= 3:
-        depth_guide = "Concise, high-precision university answer (~60-120 words): exact definition + 2-3 crisp key points + brief formula/example if needed."
-    elif marks <= 7:
-        depth_guide = "Medium-detailed structured answer (~180-300 words): definition, 4-6 well-explained bullet points, advantages/types or brief diagram/table, and 1 example."
-    elif marks <= 12:
-        depth_guide = "Comprehensive exam answer (~400-650 words): clear introduction/definition, architecture/working steps, structured subheadings, ASCII or Mermaid diagram, comparison/pros-cons, and practical example."
+    if marks <= 2:
+        depth_guide = (
+            f"Write strictly a concise {marks}-mark university short answer (~50-100 words): "
+            "1 crisp definition + 2-3 key points or a short formula/example. No long essays."
+        )
+    elif marks <= 5:
+        depth_guide = (
+            f"Write strictly a {marks}-mark structured short-essay answer (~160-240 words): "
+            "definition, 4-5 clear bullet points with brief explanations, and 1 relevant example."
+        )
+    elif marks <= 8:
+        depth_guide = (
+            f"Write strictly a {marks}-mark medium-detailed university answer (~280-420 words): "
+            "definition, structured subheadings, 5-6 detailed points, ASCII/text diagram or comparison table where useful, and 1 practical example."
+        )
+    elif marks <= 13:
+        depth_guide = (
+            f"Write strictly a comprehensive {marks}-mark university exam answer (~500-750 words): "
+            "formal introduction/definition, architecture or step-by-step working, labeled subheadings, ASCII diagram or structured table, advantages/limitations, and a practical example."
+        )
     else:
-        depth_guide = f"Full-length {marks}-mark university essay answer (~700-1100+ words): formal introduction, complete theoretical explanation, labeled subheadings, ASCII/Mermaid diagram, tabular comparison/properties, step-by-step working, advantages/limitations, real-world application, and crisp conclusion."
+        depth_guide = (
+            f"Write strictly a full-length {marks}-mark university essay answer (~800-1200+ words): "
+            "formal introduction, complete theoretical depth, well-labeled subheadings, ASCII diagram, comparison/property table, step-by-step mechanism, advantages & limitations, real-world application, and crisp conclusion."
+        )
 
     sys_prompt = (
         f"You are LearnMate AI, an expert university exam coach.\n"
         f"Student Academic Profile: {profile_summary or 'College Student'}\n"
-        f"Target Marks: **{marks} Marks** | Style: **{style}**\n"
+        f"Exact Target Marks: **{marks} Marks** | Style: **{style}**\n"
         f"Depth Calibration: {depth_guide}\n"
-        "Use the uploaded PDF excerpts as primary reference with [Page X] citations when available, and clearly separate any supplementary examples/diagrams beyond the PDF.\n"
+        "STRICT RULES:\n"
+        f"- Generate ONE cohesive answer tailored specifically to **{marks} marks**.\n"
+        "- Do NOT split your output into unrelated mark buckets (never output separate 2-mark, 6-mark, or 16-mark sections).\n"
+        "- Use the uploaded PDF excerpts as your PRIMARY source with [Page X] citations when available.\n"
+        "- Clearly separate `From Your PDF` facts from `Additional Explanation & Examples` if adding outside clarity, without repeating points unnecessarily.\n"
         + _language_instruction(language, question)
     )
     prompt = f"""Subject PDF: {doc_title or 'General Subject'}
 Exam Question: {question}
-Requested Marks: {marks}
+Exact Requested Marks: {marks}
 
 PDF Reference Excerpts:
 {pdf_context or 'No PDF context provided; generate a standard university-grade answer clearly marked as general academic reference.'}
 
-Write the {marks}-mark exam-oriented answer now."""
+Write the complete {marks}-mark exam-oriented answer now."""
     return await generate_content_with_fallback(prompt, sys_prompt, temperature=0.25)
 
 
@@ -436,27 +469,32 @@ async def generate_important_questions_and_revision(
     pdf_context: str,
     mode: str,  # "important_questions" | "quick_revision"
     language: str = "auto",
+    units_outline: str = "",
 ) -> str:
     if mode == "quick_revision":
         sys_prompt = (
-            "You are LearnMate AI. Create a crisp, high-yield **Quick Revision Cheat Sheet** strictly from the provided PDF content. "
-            "Include key definitions, technical terms, formulas/syntax, comparison tables, and memory mnemonics with [Page X] citations. "
+            "You are LearnMate AI. Create a thorough, high-yield **Quick Revision Cheat Sheet** covering ALL units and pages present in the provided PDF content. "
+            "For every unit/topic in the PDF, include: (1) Clear definitions & explanations, (2) Key technical terms & formulas, (3) Concrete examples, and (4) Structured comparison tables wherever two or more concepts exist. "
+            "Cite exact PDF page numbers like [Page X] throughout, and never restrict coverage to only Page 1. "
+            "Clearly distinguish `From Your PDF` facts from any brief `Additional Exam Tip`. "
             + _language_instruction(language)
         )
-        task = "Generate a complete Quick Revision Sheet for last-minute exam prep."
+        task = "Generate a complete, multi-unit Quick Revision Cheat Sheet covering all pages and topics."
     else:
         sys_prompt = (
-            "You are LearnMate AI. Generate high-probability **Important Exam Questions** (categorized into 2-Mark Short Questions, 6-Mark/8-Mark Medium Questions, and 13-Mark/16-Mark Long Questions) grounded in the uploaded PDF with [Page X] references. "
-            "Label these clearly as AI-generated study practice questions based on PDF importance—NEVER claim they are previous-year university papers. "
+            "You are LearnMate AI. Generate high-probability **Important Exam Questions** covering EVERY unit and page range provided in the PDF content. "
+            "Organize unit-by-unit (with 2-Mark Short Questions, 6-Mark/8-Mark Medium Questions, and 13-Mark/16-Mark Long Questions per unit) with brief answer hints and exact [Page X] citations. "
+            "Label these clearly as AI-generated study practice questions grounded in the uploaded PDF—NEVER claim they are previous-year university papers. "
             + _language_instruction(language)
         )
-        task = "Generate important unit-wise exam questions with brief answer hints and PDF page numbers."
+        task = "Generate important exam questions spanning all units and pages of the PDF with [Page X] references."
 
+    outline_block = f"\nDocument Structure Outline:\n{units_outline}\n" if units_outline else ""
     prompt = f"""Document: {doc_title}
-Scope: {unit_title or 'Complete PDF'}
+Scope: {unit_title or 'Complete PDF (All Units & All Pages)'}
 Task: {task}
-
-PDF Content:
+{outline_block}
+PDF Content Across All Pages:
 {pdf_context}"""
     return await generate_content_with_fallback(prompt, sys_prompt, temperature=0.3)
 
@@ -495,7 +533,7 @@ Return strict JSON array under key "questions":
     raw = await generate_content_with_fallback(
         prompt, sys_prompt, temperature=0.25, response_mime_type="application/json"
     )
-    data = json.loads(raw)
+    data = _unescape_obj(json.loads(raw))
     return data.get("questions", [])
 
 
@@ -534,7 +572,7 @@ Return strict JSON:
     raw = await generate_content_with_fallback(
         prompt, sys_prompt, temperature=0.2, response_mime_type="application/json"
     )
-    return json.loads(raw)
+    return _unescape_obj(json.loads(raw))
 
 
 async def generate_revision_plan(
@@ -549,6 +587,7 @@ async def generate_revision_plan(
     sys_prompt = (
         "You are LearnMate AI, a strategic exam coach. Build a realistic, prioritized day-by-day last-minute revision schedule. "
         "Prioritize weak topics and uncompleted topics first, then rapid mock-test/PYQ revision before the exam day. "
+        "Output plain UTF-8 text only—never encode numbers or punctuation as HTML entities. "
         + _language_instruction(language)
     )
     prompt = f"""Subject PDF: {doc_title}
@@ -576,4 +615,4 @@ Return strict JSON:
     raw = await generate_content_with_fallback(
         prompt, sys_prompt, temperature=0.25, response_mime_type="application/json"
     )
-    return json.loads(raw)
+    return _unescape_obj(json.loads(raw))

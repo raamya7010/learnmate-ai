@@ -11,6 +11,7 @@ from app.routers import (
     documents,
     exam_prep,
     health,
+    history,
     learning,
     profile,
     quizzes,
@@ -58,6 +59,7 @@ app.include_router(chat.router)
 app.include_router(exam_prep.router)
 app.include_router(quizzes.router)
 app.include_router(dashboard.router)
+app.include_router(history.router)
 
 
 @app.get("/")
